@@ -16,7 +16,7 @@ import sys
 import threading
 import tkinter as tk
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
@@ -48,6 +48,8 @@ class Settings:
     api_key: str = ""
     max_textbook_tokens: int = 150_000
     chunks_per_question: int = 6
+    # Per textbook file name: PDF page number minus printed page number.
+    page_offsets: dict = field(default_factory=dict)
 
     @classmethod
     def load(cls) -> "Settings":
@@ -350,6 +352,23 @@ class App:
         ttk.Button(row, text="Remove", command=self.clear_textbook).pack(side="left", padx=6)
         self.book_label = ttk.Label(tab, text="No textbook loaded. Answers will rely on general knowledge.", wraplength=900)
         self.book_label.pack(anchor="w", pady=8)
+
+        offset_row = ttk.Frame(tab)
+        offset_row.pack(fill="x", pady=(0, 8))
+        ttk.Label(offset_row, text="Page numbers: printed page").pack(side="left")
+        self.printed_var = tk.StringVar()
+        ttk.Entry(offset_row, textvariable=self.printed_var, width=6).pack(side="left", padx=4)
+        ttk.Label(offset_row, text="is PDF page").pack(side="left")
+        self.pdfpage_var = tk.StringVar()
+        ttk.Entry(offset_row, textvariable=self.pdfpage_var, width=6).pack(side="left", padx=4)
+        ttk.Button(offset_row, text="Apply", command=self.apply_page_offset).pack(side="left", padx=4)
+        ttk.Label(
+            offset_row,
+            text="Open the PDF, find any page with a printed number, and enter both numbers, "
+            "so 'p.74' in the form finds the right page.",
+            foreground="#666",
+            wraplength=520,
+        ).pack(side="left", padx=8)
         ttk.Label(tab, text="Preview:").pack(anchor="w")
         self.book_preview = tk.Text(tab, wrap="word", state="disabled", background="#fafafa")
         self.book_preview.pack(fill="both", expand=True)
@@ -568,10 +587,11 @@ class App:
         self.book_label.configure(text=f"Reading {Path(path).name}…")
         self.set_status("Extracting text from the textbook…")
         max_tokens, top_k = self.settings.max_textbook_tokens, self.settings.chunks_per_question
+        offset = self.settings.page_offsets.get(Path(path).name)
 
         def work():
             book = textbook.load_textbook(path)
-            return book, textbook.TextbookContext(book, max_tokens=max_tokens, top_k=top_k)
+            return book, textbook.TextbookContext(book, max_tokens=max_tokens, top_k=top_k, page_offset=offset)
 
         def done(result):
             self.book, self.book_ctx = result
@@ -593,13 +613,56 @@ class App:
                 text=f"{self.book.name}: {len(self.book.pages)} pages/sections, "
                 f"{self.book.char_count:,} characters. {self.book_ctx.mode_description}"
             )
-            preview = self.book_ctx.full_text[:20_000]
+            offset = self.book_ctx.page_offset
+            if offset is not None and not self.pdfpage_var.get():
+                self.printed_var.set("1")
+                self.pdfpage_var.set(str(1 + offset))
+            if self.book.scanned:
+                preview = (
+                    "This PDF is a scan, so there is no text to preview. That's fine: when a question "
+                    "(or its form section) mentions a page such as p.74, that page and the next one "
+                    "are sent to Claude as images.\n\nSet the page numbers above first, or p.74 will "
+                    "be read as the 74th page of the file."
+                )
+            else:
+                preview = self.book_ctx.full_text[:20_000]
             if len(self.book_ctx.full_text) > 20_000:
                 preview += "\n\n[… preview truncated; the full text is used for answering …]"
         self.book_preview.configure(state="normal")
         self.book_preview.delete("1.0", "end")
         self.book_preview.insert("1.0", preview)
         self.book_preview.configure(state="disabled")
+
+    def _rebuild_book_ctx(self):
+        if self.book:
+            self.book_ctx = textbook.TextbookContext(
+                self.book,
+                max_tokens=self.settings.max_textbook_tokens,
+                top_k=self.settings.chunks_per_question,
+                page_offset=self.settings.page_offsets.get(self.book.name),
+            )
+            self._show_textbook()
+
+    def apply_page_offset(self):
+        if not self.book:
+            self.error("Page numbers", "Load a textbook first.")
+            return
+        try:
+            printed = int(self.printed_var.get().strip())
+            pdf_page = int(self.pdfpage_var.get().strip())
+        except ValueError:
+            self.error("Page numbers", "Enter two whole numbers, e.g. printed page 65 is PDF page 75.")
+            return
+        if not 1 <= pdf_page <= len(self.book.pages):
+            self.error("Page numbers", f"The PDF has {len(self.book.pages)} pages.")
+            return
+        self.settings.page_offsets[self.book.name] = pdf_page - printed
+        try:
+            self.settings.save()
+        except OSError:
+            pass
+        self._rebuild_book_ctx()
+        self.set_status(f"Printed page N is now PDF page N{pdf_page - printed:+d}.")
 
     def clear_textbook(self):
         self.book = self.book_ctx = None
@@ -664,13 +727,7 @@ class App:
 
     def on_settings_changed(self):
         self.set_status("Settings saved.")
-        if self.book:
-            self.book_ctx = textbook.TextbookContext(
-                self.book,
-                max_tokens=self.settings.max_textbook_tokens,
-                top_k=self.settings.chunks_per_question,
-            )
-            self._show_textbook()
+        self._rebuild_book_ctx()
 
     def answer_selected(self):
         ids = set(self.tree.selection())

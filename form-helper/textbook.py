@@ -56,9 +56,20 @@ class Textbook:
         return Path(self.path).name
 
     @property
+    def is_pdf(self) -> bool:
+        return self.path.lower().endswith(".pdf")
+
+    @property
+    def scanned(self) -> bool:
+        """A PDF of page images with (almost) no text layer."""
+        return self.is_pdf and self.char_count < 20 * max(1, len(self.pages))
+
+    @property
     def full_text(self) -> str:
         parts = []
         for p in self.pages:
+            if not p.text.strip():
+                continue
             header = f"--- {_label_name(p.label)} ---\n" if p.label else ""
             parts.append(header + p.text.strip())
         return "\n\n".join(parts)
@@ -76,6 +87,35 @@ def _label_name(label: str) -> str:
     if not label:
         return ""
     return label if label.startswith("§") else f"Page {label}"
+
+
+_PAGE_REF = re.compile(
+    r"\b(?:pp?\.|pages?)\s*(\d{1,4})(?:\s*[-–~]\s*(\d{1,4}))?|(\d{1,4})\s*(?:[-–~]\s*(\d{1,4})\s*)?쪽",
+    re.I,
+)
+
+
+def find_page_refs(text: str) -> list[int]:
+    """Printed page numbers mentioned in a question, e.g. "p.74", "pp. 74-75", "74쪽"."""
+    pages: list[int] = []
+    for m in _PAGE_REF.finditer(text or ""):
+        start = int(m.group(1) or m.group(3))
+        end_s = m.group(2) or m.group(4)
+        end = int(end_s) if end_s else start
+        if end < start or end - start > 5:
+            end = start
+        for n in range(start, end + 1):
+            if n not in pages:
+                pages.append(n)
+    return pages
+
+
+def _has_printed_number(text: str, n: int) -> bool:
+    """True if the page prints number n on its own line near the top or bottom."""
+    lines = [ln.strip() for ln in text.strip().splitlines() if ln.strip()]
+    edge = lines[:3] + lines[-3:]
+    pat = re.compile(rf"^(?:p\.?\s*|-\s*)?{n}(?:\s*-)?$|^{n}\s+\S.{{0,60}}$|^.{{0,60}}\S\s+{n}$", re.I)
+    return any(pat.match(ln) for ln in edge)
 
 
 def estimate_tokens(text: str) -> int:
@@ -104,12 +144,33 @@ def load_textbook(path: str) -> Textbook:
     except Exception as exc:  # library-specific parse errors
         raise TextbookError(f"Couldn't read {p.name}: {exc}") from exc
 
+    if suffix == ".pdf":
+        # Keep every page (even image-only ones) so page numbers stay correct.
+        if not pages:
+            raise TextbookError(f"{p.name} has no pages.")
+        return Textbook(path=str(p), pages=pages)
     pages = [pg for pg in pages if pg.text.strip()]
     if not pages:
-        raise TextbookError(
-            f"No text found in {p.name}. If it's a scanned PDF, run it through OCR first."
-        )
+        raise TextbookError(f"No text found in {p.name}.")
     return Textbook(path=str(p), pages=pages)
+
+
+MAX_ATTACHED_PAGES = 6
+
+
+def extract_pdf_pages(path: str, indices: list[int]) -> bytes:
+    """Copy the given 0-based pages of a PDF into a new, small PDF."""
+    import io
+
+    from pypdf import PdfReader, PdfWriter
+
+    reader = PdfReader(path)
+    writer = PdfWriter()
+    for i in indices:
+        writer.add_page(reader.pages[i])
+    buf = io.BytesIO()
+    writer.write(buf)
+    return buf.getvalue()
 
 
 def _load_pdf(path: Path) -> list[Page]:
@@ -247,27 +308,70 @@ class BM25:
 class TextbookContext:
     """Decides, per question, which textbook text goes into the prompt."""
 
-    def __init__(self, book: Textbook, max_tokens: int = 150_000, top_k: int = 6):
+    def __init__(self, book: Textbook, max_tokens: int = 150_000, top_k: int = 6,
+                 page_offset: int | None = None):
         self.book = book
         self.max_tokens = max_tokens
         self.top_k = top_k
+        # PDF page number = printed page number + page_offset (None = work it out).
+        self.page_offset = page_offset
         self.full_text = book.full_text
-        self.fits_whole = estimate_tokens(self.full_text) <= max_tokens
+        self.fits_whole = not book.scanned and estimate_tokens(self.full_text) <= max_tokens
         self.chunks: list[Chunk] = []
         self._bm25: BM25 | None = None
-        if not self.fits_whole:
+        self._pdf_cache: dict[tuple, bytes] = {}
+        if not self.fits_whole and not book.scanned:
             self.chunks = chunk_textbook(book)
             self._bm25 = BM25([c.tokens for c in self.chunks])
 
     @property
     def mode_description(self) -> str:
         tokens = estimate_tokens(self.full_text)
+        if self.book.scanned:
+            offset = (
+                f"printed page N = PDF page N{self.page_offset:+d}" if self.page_offset is not None
+                else "page offset not set: printed page N is assumed to be PDF page N"
+            )
+            return (
+                "Scanned PDF (no text layer). The page a question points to (e.g. p.74) and the "
+                f"page after it are sent to Claude as page images ({offset})."
+            )
         if self.fits_whole:
             return f"Whole textbook sent with each question (~{tokens:,} tokens, cached)."
         return (
             f"Textbook is ~{tokens:,} tokens (over the {self.max_tokens:,} limit): "
             f"split into {len(self.chunks)} chunks, top {self.top_k} sent per question."
         )
+
+    def page_indices_for(self, printed_page: int) -> list[int]:
+        """0-based indexes of the file pages showing this printed page number."""
+        n = len(self.book.pages)
+        if self.page_offset is not None:
+            idx = printed_page + self.page_offset - 1
+            return [idx] if 0 <= idx < n else []
+        found = [i for i, p in enumerate(self.book.pages) if _has_printed_number(p.text, printed_page)]
+        if found:
+            return found[:2]
+        return [printed_page - 1] if 0 < printed_page <= n else []
+
+    def pages_for(self, printed_page: int) -> list[Page]:
+        return [self.book.pages[i] for i in self.page_indices_for(printed_page)]
+
+    def attached_page_indices(self, printed_pages: list[int]) -> list[int]:
+        """Pages to send as images: each referenced page plus the one after it."""
+        out: list[int] = []
+        for n in printed_pages:
+            for i in self.page_indices_for(n):
+                for j in (i, i + 1):
+                    if j < len(self.book.pages) and j not in out:
+                        out.append(j)
+        return sorted(out)[:MAX_ATTACHED_PAGES]
+
+    def pdf_for(self, indices: list[int]) -> bytes:
+        key = tuple(indices)
+        if key not in self._pdf_cache:
+            self._pdf_cache[key] = extract_pdf_pages(self.book.path, indices)
+        return self._pdf_cache[key]
 
     def relevant_chunks(self, query: str, k: int | None = None) -> list[Chunk]:
         if self.fits_whole or not self._bm25:

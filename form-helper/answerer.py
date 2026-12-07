@@ -6,6 +6,7 @@ without an API key or network access.
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -14,7 +15,8 @@ from datetime import datetime
 from typing import Any
 
 from form_parser import CHECKBOXES, CHOICE_TYPES, PARAGRAPH, Question
-from textbook import TextbookContext
+from textbook import TextbookContext, find_page_refs
+
 
 DEFAULT_MODEL = "claude-sonnet-5-5"
 MAX_TOKENS = 16_000
@@ -49,6 +51,11 @@ Rules:
 - Write the answer in the language the question expects: if the question is in Korean (or
   another language), answer in that language unless it asks for a translation. Copy option
   text exactly as given, including any Korean.
+- When the question names a textbook page (e.g. "p.74"), that is the page number printed in
+  the book. Answer from that page. If the options are only labels such as "1)", "2)", "A",
+  they refer to the numbered items (pictures, speakers, sentences) on that page: work out
+  which item is right and answer with its label exactly as the option shows it.
+- A checkbox question that asks for one thing ("choose the person who ...") gets one option.
 - "explanation": one to three sentences (in English) on why this is the answer.
 - "source": the page or section the answer comes from (e.g. "Page 42" or "Transcript"),
   followed by a short quote that supports it. Write "General knowledge" if neither source covers it.
@@ -149,13 +156,43 @@ def build_system(ctx: TextbookContext | None) -> list[dict]:
 
 
 def _question_query(q: Question) -> str:
-    return " ".join([q.title, q.description, *q.options])
+    return " ".join([q.title, q.description, q.section, q.section_description, *q.options])
+
+
+def _labels_only(options: list[str]) -> bool:
+    return bool(options) and all(re.fullmatch(r"\(?[0-9A-Za-z①-⑳ㄱ-ㅎ가-하]{1,2}[).]?", o.strip()) for o in options)
+
+
+def question_page_refs(q: Question) -> list[int]:
+    return find_page_refs(" ".join([q.title, q.description, q.section, q.section_description]))
+
+
+def build_user_content(q: Question, ctx: TextbookContext | None, transcript: str = ""):
+    """The user turn: referenced PDF pages (if any) as a document, then the question text."""
+    text = build_user_message(q, ctx, transcript)
+    refs = question_page_refs(q)
+    if not (ctx and ctx.book.is_pdf and refs):
+        return text
+    indices = ctx.attached_page_indices(refs)
+    if not indices:
+        return text
+    data = base64.standard_b64encode(ctx.pdf_for(indices)).decode("ascii")
+    return [
+        {
+            "type": "document",
+            "source": {"type": "base64", "media_type": "application/pdf", "data": data},
+            "title": f"Textbook, printed page(s) {', '.join(map(str, refs))}",
+        },
+        {"type": "text", "text": text},
+    ]
 
 
 def build_user_message(q: Question, ctx: TextbookContext | None, transcript: str = "") -> str:
     parts = [f"Question type: {q.type_label}"]
     if q.section:
         parts.append(f"Form section: {q.section}")
+    if q.section_description:
+        parts.append(f"Section instructions: {q.section_description}")
     parts.append(f"Question: {q.title}")
     if q.description:
         parts.append(f"Question details: {q.description}")
@@ -163,21 +200,46 @@ def build_user_message(q: Question, ctx: TextbookContext | None, transcript: str
         how = "choose every correct option" if q.qtype == CHECKBOXES else "choose exactly one"
         opts = "\n".join(f"- {o}" for o in q.options)
         parts.append(f"Options ({how}):\n{opts}")
+        if _labels_only(q.options):
+            parts.append(
+                "The options are only labels: they refer to the numbered items on the textbook "
+                "page this question or its section points to."
+            )
     elif q.qtype == PARAGRAPH:
         parts.append("Answer format: free response, 2-5 sentences unless the question needs more.")
     else:
         parts.append("Answer format: free response; keep it short if the question asks for a single fact.")
 
+    page_refs = question_page_refs(q)
+    attached = ctx.attached_page_indices(page_refs) if (ctx and ctx.book.is_pdf and page_refs) else []
     if ctx is None:
         parts.append("No textbook was provided.")
-    elif ctx.fits_whole:
-        parts.append("Use the textbook in the system prompt.")
     else:
-        chunks = ctx.relevant_chunks(_question_query(q))
-        excerpt_text = "\n\n".join(
-            f"<excerpt location=\"{c.label or 'unknown'}\">\n{c.text}\n</excerpt>" for c in chunks
-        )
-        parts.append(f"Relevant textbook excerpts:\n{excerpt_text}")
+        if page_refs:
+            refs = ", ".join(map(str, page_refs))
+            if attached:
+                pdf_pages = ", ".join(str(i + 1) for i in attached)
+                parts.append(
+                    f"The question refers to printed textbook page(s) {refs}. Those pages and the page "
+                    f"after each are attached above as a PDF (file pages {pdf_pages}, in order). "
+                    "Look at the pictures and numbered items on them."
+                )
+            else:
+                parts.append(f"The question refers to printed textbook page(s) {refs}.")
+        if ctx.book.scanned:
+            if not attached:
+                parts.append(
+                    "The textbook is a scan and this question names no page, so no textbook pages "
+                    "are attached. Lower your confidence if the answer depends on the book."
+                )
+        elif ctx.fits_whole:
+            parts.append("The textbook text is in the system prompt.")
+        elif not attached:
+            excerpts = [
+                f"<excerpt location=\"{c.label or 'unknown'}\">\n{c.text}\n</excerpt>"
+                for c in ctx.relevant_chunks(_question_query(q))
+            ]
+            parts.append("Relevant textbook excerpts:\n" + "\n\n".join(excerpts))
 
     if q.listening:
         if transcript.strip():
@@ -305,7 +367,7 @@ class Answerer:
             model=self.model,
             max_tokens=MAX_TOKENS,
             system=build_system(self.textbook),
-            messages=[{"role": "user", "content": build_user_message(q, self.textbook, transcript)}],
+            messages=[{"role": "user", "content": build_user_content(q, self.textbook, transcript)}],
             output_config={"format": {"type": "json_schema", "schema": answer_schema(q)}},
         )
         if self.model in FALLBACK_MODELS:

@@ -168,3 +168,31 @@ def test_personal_question_not_sent():
     assert result.skipped and not result.is_low_confidence and result.error is None
     assert client.messages.calls == []
     assert "SKIPPED" in answerer.export_text([result])
+
+
+def test_referenced_pdf_pages_are_attached(tmp_path):
+    import base64
+    from test_textbook import make_blank_pdf
+
+    path = tmp_path / "scan.pdf"
+    make_blank_pdf(path)
+    ctx = tb.TextbookContext(tb.load_textbook(str(path)), page_offset=10)
+    q = fp.Question(id="1", title="Choose the person who speaks in a wrong way.", qtype=fp.CHECKBOXES,
+                    options=["1)", "2)", "3)", "4)"], section="I. 준비해 봅시다", section_description="p.5")
+    client = FakeClient([{"answer": ["2)"], "explanation": "x", "source": "p.5", "confidence": "medium"}])
+    result = answerer.Answerer(client, textbook=ctx).answer(q)
+    assert result.answer == ["2)"]
+    content = client.messages.calls[0]["messages"][0]["content"]
+    doc, text = content
+    assert doc["type"] == "document" and doc["source"]["media_type"] == "application/pdf"
+    assert base64.b64decode(doc["source"]["data"]).startswith(b"%PDF")
+    assert "file pages 15, 16" in text["text"] and "only labels" in text["text"]
+
+
+def test_scanned_book_without_page_ref():
+    from types import SimpleNamespace as NS
+
+    ctx = NS(book=NS(is_pdf=True, scanned=True), fits_whole=False)
+    q = fp.Question(id="1", title="What is 약속?", qtype=fp.SHORT_ANSWER)
+    msg = answerer.build_user_message(q, ctx)
+    assert "names no page" in msg

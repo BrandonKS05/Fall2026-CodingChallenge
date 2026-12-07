@@ -46,7 +46,7 @@ TYPE_LABELS = {
 }
 
 _LISTENING_WORDS = re.compile(
-    r"\b(listen\w*|audio|video|recording|youtube)\b|듣기|청해|녹음|오디오|비디오|동영상|영상", re.I
+    r"\b(listen\w*|audio|video|recording|youtube)\b|듣기|들어\s*봅시다|들어\s*보세요|청해|녹음|오디오|비디오|동영상|영상", re.I
 )
 # Questions about the person filling in the form: Claude can't know these.
 # Korean fields must START the question ("이름이 무엇입니까?"), so a listening
@@ -79,6 +79,7 @@ class Question:
     options: list[str] = field(default_factory=list)
     description: str = ""
     section: str = ""
+    section_description: str = ""  # e.g. "p.74": often says which textbook page to use
     required: bool = False
     listening: bool = False
     personal: bool = False  # asks for the user's own info (name, ID...): never sent to Claude
@@ -213,6 +214,7 @@ def parse_load_data(data: list) -> Form:
 
     questions: list[Question] = []
     section = ""
+    section_desc = ""
     section_is_listening = False
 
     for item in items:
@@ -226,6 +228,7 @@ def parse_load_data(data: list) -> Form:
 
         if code == TYPE_SECTION:
             section = q_title
+            section_desc = q_desc
             section_is_listening = bool(_LISTENING_WORDS.search(f"{q_title} {q_desc}"))
             continue
         if code == TYPE_VIDEO:
@@ -248,6 +251,7 @@ def parse_load_data(data: list) -> Form:
                 options=options,
                 description=q_desc,
                 section=section,
+                section_description=section_desc,
                 required=bool(required),
                 listening=listening,
                 personal=is_personal_question(qtitle),

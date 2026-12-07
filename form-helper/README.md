@@ -23,6 +23,13 @@ answer into the form yourself.
    default, about 600,000 characters) the whole book is sent with every question and cached,
    so later questions cost much less. Longer books are split into chunks and each question
    gets the 6 most relevant chunks (BM25 keyword scoring).
+   **Page references and scanned books:** when a question or its form section mentions a
+   page (`p.74`, `pp. 74-75`, `74쪽`), that page and the next one are cut out of the PDF and
+   sent to Claude as a PDF it can see, pictures included. This is how option labels like
+   "1)"–"4)" get matched to the numbered pictures in the book. A scanned PDF with no text
+   layer works this way only. Because a book's printed page numbers rarely match the PDF's
+   page count, enter one pair on the Textbook tab ("printed page 65 is PDF page 75"); the app
+   remembers it for that file.
 3. **Listening**: click **Start listening**, play the video out loud, click **Stop**. The
    audio is transcribed locally with faster-whisper (model `base` by default). The transcript
    is editable, so fix any misheard words. Questions marked **Listening** on the Questions tab

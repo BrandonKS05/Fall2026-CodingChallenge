@@ -53,3 +53,38 @@ def test_large_book_uses_bm25_chunks():
     assert 1 <= len(best) <= 2  # chunks with no matching words are left out
     assert any("powerhouse" in c.text for c in best)
     assert all(c.label.startswith("Pages 2") or c.label == "Page 2" for c in best if "powerhouse" in c.text)
+
+
+def make_blank_pdf(path, pages=20):
+    from pypdf import PdfWriter
+
+    w = PdfWriter()
+    for _ in range(pages):
+        w.add_blank_page(width=200, height=200)
+    with open(path, "wb") as fh:
+        w.write(fh)
+
+
+def test_scanned_pdf_and_page_offset(tmp_path):
+    from pypdf import PdfReader
+    import io
+
+    path = tmp_path / "scan.pdf"
+    make_blank_pdf(path)
+    book = tb.load_textbook(str(path))
+    assert book.scanned and len(book.pages) == 20
+    ctx = tb.TextbookContext(book, page_offset=10)
+    assert not ctx.fits_whole and ctx.chunks == []
+    assert ctx.page_indices_for(5) == [14]  # printed 5 -> PDF page 15
+    assert ctx.attached_page_indices([5]) == [14, 15]
+    assert ctx.page_indices_for(50) == []  # past the end
+    assert len(PdfReader(io.BytesIO(ctx.pdf_for([14, 15]))).pages) == 2
+    no_offset = tb.TextbookContext(book)
+    assert no_offset.page_indices_for(5) == [4]
+
+
+def test_find_page_refs():
+    assert tb.find_page_refs("p.74") == [74]
+    assert tb.find_page_refs("See pp. 74-75 and page 80") == [74, 75, 80]
+    assert tb.find_page_refs("74쪽을 보십시오") == [74]
+    assert tb.find_page_refs("Choose the person") == []
