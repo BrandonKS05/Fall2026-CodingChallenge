@@ -282,6 +282,7 @@ class App:
         url_entry.bind("<Return>", lambda e: self.load_form())
         self.load_btn = ttk.Button(top, text="Load form", command=self.load_form, style="Accent.TButton")
         self.load_btn.pack(side="left")
+        ttk.Button(top, text="Open saved page…", command=self.open_saved_page).pack(side="left", padx=(6, 0))
         ttk.Button(top, text="Paste questions…", command=self.open_manual).pack(side="left", padx=6)
         ttk.Button(top, text="Settings", command=lambda: SettingsDialog(self)).pack(side="left")
 
@@ -307,11 +308,12 @@ class App:
         pane.pack(fill="both", expand=True, pady=6)
 
         tree_frame = ttk.Frame(pane)
-        cols = ("n", "listening", "type", "title")
+        cols = ("n", "listening", "skip", "type", "title")
         self.tree = ttk.Treeview(tree_frame, columns=cols, show="headings", selectmode="extended")
         for col, text, width, stretch in (
             ("n", "#", 40, False),
             ("listening", "Listening", 80, False),
+            ("skip", "Skip", 70, False),
             ("type", "Type", 120, False),
             ("title", "Question", 600, True),
         ):
@@ -332,7 +334,8 @@ class App:
         btns = ttk.Frame(tab)
         btns.pack(fill="x")
         ttk.Button(btns, text="Toggle listening (double-click)", command=self.toggle_listening).pack(side="left")
-        ttk.Button(btns, text="Edit as text…", command=self.edit_questions_as_text).pack(side="left", padx=6)
+        ttk.Button(btns, text="Toggle skip", command=self.toggle_skip).pack(side="left", padx=6)
+        ttk.Button(btns, text="Edit as text…", command=self.edit_questions_as_text).pack(side="left")
         self.answer_all_btn = ttk.Button(btns, text="Answer all", command=self.answer_all, style="Accent.TButton")
         self.answer_all_btn.pack(side="right")
         self.answer_sel_btn = ttk.Button(btns, text="Answer selected", command=self.answer_selected)
@@ -410,6 +413,11 @@ class App:
         def failed(exc):
             self.load_btn.configure(state="normal")
             msg = str(exc) if isinstance(exc, form_parser.FormParseError) else f"{type(exc).__name__}: {exc}"
+            if msg == form_parser.SIGN_IN_HELP:
+                if messagebox.askyesno("Sign-in required", f"{msg}\n\nOpen a saved page now?", parent=self.root):
+                    self.open_saved_page()
+                self.set_status("Form needs sign-in: use Open saved page….")
+                return
             if messagebox.askyesno(
                 "Couldn't load the form",
                 f"{msg}\n\nDo you want to paste the questions in by hand instead?",
@@ -419,6 +427,26 @@ class App:
             self.set_status("Form not loaded.")
 
         self.run_bg(lambda: form_parser.load_form(url), done, failed)
+
+    def open_saved_page(self):
+        path = filedialog.askopenfilename(
+            parent=self.root,
+            title="Open the form page you saved from your browser",
+            filetypes=[("Web page", "*.html *.htm *.mhtml"), ("All files", "*.*")],
+        )
+        if not path:
+            return
+        self.set_status("Reading saved page…")
+
+        def failed(exc):
+            msg = str(exc) if isinstance(exc, form_parser.FormParseError) else f"{type(exc).__name__}: {exc}"
+            self.error("Saved page", msg)
+
+        self.run_bg(
+            lambda: form_parser.load_form_file(path),
+            lambda form: self.set_questions(form.questions, form.title),
+            failed,
+        )
 
     def open_manual(self):
         ManualEntryDialog(self)
@@ -435,6 +463,8 @@ class App:
                 tags.append("[short]")
             if q.listening:
                 tags.append("[listening]")
+            if q.personal:
+                tags.append("[skip]")
             block = [f"{q.title} {' '.join(tags)}".strip()]
             block += [f"- {o}" for o in q.options]
             lines.append("\n".join(block))
@@ -447,8 +477,12 @@ class App:
         self._refresh_tree()
         self._render_answers()
         n_listen = sum(q.listening for q in questions)
+        n_skip = sum(q.personal for q in questions)
         self.form_label.configure(text=f"{title} — {len(questions)} questions ({n_listen} marked listening)")
-        self.set_status(f"Loaded {len(questions)} questions. Check which ones are listening questions.")
+        msg = f"Loaded {len(questions)} questions. Check which ones are listening questions."
+        if n_skip:
+            msg += f" {n_skip} ask for your own info (name, ID…) and will be skipped."
+        self.set_status(msg)
         self.nb.select(0)
 
     def _refresh_tree(self):
@@ -457,15 +491,18 @@ class App:
         for i, q in enumerate(self.questions):
             ans = self.answers.get(q.id)
             tag = ()
-            if ans is not None:
+            if q.personal:
+                tag = ("skipped",)
+            elif ans is not None:
                 tag = ("error",) if ans.error else (("low",) if ans.is_low_confidence else ("done",))
             self.tree.insert(
                 "", "end", iid=q.id, tags=tag,
-                values=(i + 1, "✓" if q.listening else "", q.type_label, q.title),
+                values=(i + 1, "✓" if q.listening else "", "personal" if q.personal else "", q.type_label, q.title),
             )
         self.tree.tag_configure("low", background=LOW_BG)
         self.tree.tag_configure("error", background=ERROR_BG)
         self.tree.tag_configure("done", background="#e8f5e9")
+        self.tree.tag_configure("skipped", foreground="#888")
         keep = [iid for iid in selected if self.tree.exists(iid)]
         if keep:
             self.tree.selection_set(keep)
@@ -504,6 +541,19 @@ class App:
         self.form_label.configure(
             text=f"{self.form_title} — {len(self.questions)} questions ({n_listen} marked listening)"
         )
+
+    def toggle_skip(self):
+        sel = self.tree.selection()
+        if not sel:
+            self.set_status("Select one or more questions first.")
+            return
+        qs = [q for q in (self._question(i) for i in sel) if q]
+        new_value = not all(q.personal for q in qs)
+        for q in qs:
+            q.personal = new_value
+            self.answers.pop(q.id, None)
+        self._refresh_tree()
+        self._render_answers()
 
     # -------------------------------------------------------------- textbook
 
@@ -647,7 +697,7 @@ class App:
             return
 
         transcript = self.transcript.get("1.0", "end").strip()
-        if any(q.listening for q in qs) and not transcript:
+        if any(q.listening and not q.personal for q in qs) and not transcript:
             if not messagebox.askyesno(
                 "No transcript",
                 "Some questions are marked as listening questions, but the transcript is empty.\n\n"
@@ -686,8 +736,11 @@ class App:
             self.answer_sel_btn.configure(state="normal")
             done = [self.answers[q.id] for q in qs if q.id in self.answers]
             errors = [a for a in done if a.error]
+            skipped = [a for a in done if a.skipped]
             low = [a for a in done if a.is_low_confidence]
-            msg = f"Answered {len(done) - len(errors)}/{total}."
+            msg = f"Answered {len(done) - len(errors) - len(skipped)}/{total}."
+            if skipped:
+                msg += f" {len(skipped)} personal question(s) skipped."
             if low:
                 msg += f" {len(low)} low confidence."
             if errors:
@@ -722,7 +775,7 @@ class App:
             self._card(a, index.get(a.question.id, 0))
 
     def _card(self, a: answerer.Answer, number: int):
-        bg = ERROR_BG if a.error else (LOW_BG if a.is_low_confidence else CARD_BG)
+        bg = ERROR_BG if a.error else (LOW_BG if a.is_low_confidence else ("#eeeeee" if a.skipped else CARD_BG))
         card = tk.Frame(self.cards.inner, background=bg, highlightbackground="#d0d0d8", highlightthickness=1)
         card.pack(fill="x", padx=6, pady=5)
         wrap = 900
@@ -734,7 +787,7 @@ class App:
             head, text=f"{number}. {a.question.title}", background=bg, anchor="w", justify="left",
             font=("TkDefaultFont", 10, "bold"), wraplength=wrap - 120,
         ).pack(side="left", fill="x", expand=True)
-        if not a.error:
+        if not a.error and not a.skipped:
             ttk.Button(head, text="Copy", command=lambda: self.copy(a.answer_text)).pack(side="right")
 
         def line(label, value, **kw):
@@ -748,6 +801,8 @@ class App:
         line("Type", f"{a.question.type_label}{listen}", foreground="#555")
         if a.error:
             line("Error", a.error, foreground="#b71c1c")
+        elif a.skipped:
+            line("Skipped", "This asks for your own information. Fill it in yourself.", foreground="#555")
         else:
             line("Answer", a.answer_text, font=("TkDefaultFont", 11, "bold"))
             line("Explanation", a.explanation)

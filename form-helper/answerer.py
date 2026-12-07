@@ -46,7 +46,10 @@ Rules:
 - Checkboxes: "answer" is a list of every correct option, each copied word for word.
 - Free response: write a clear, well-formed answer of 2-5 sentences, unless the question
   clearly asks for something shorter (a word, a number, a name) or longer.
-- "explanation": one to three sentences on why this is the answer.
+- Write the answer in the language the question expects: if the question is in Korean (or
+  another language), answer in that language unless it asks for a translation. Copy option
+  text exactly as given, including any Korean.
+- "explanation": one to three sentences (in English) on why this is the answer.
 - "source": the page or section the answer comes from (e.g. "Page 42" or "Transcript"),
   followed by a short quote that supports it. Write "General knowledge" if neither source covers it.
 - "confidence": "high" if the source states it directly, "medium" if it needs some
@@ -68,16 +71,19 @@ class Answer:
     error: str | None = None
     notes: list[str] = field(default_factory=list)
     model: str = ""
+    skipped: bool = False  # personal question: not sent to Claude
 
     @property
     def answer_text(self) -> str:
+        if self.skipped:
+            return "(fill this in yourself)"
         if isinstance(self.answer, list):
             return "; ".join(self.answer) if self.answer else "(none selected)"
         return str(self.answer)
 
     @property
     def is_low_confidence(self) -> bool:
-        return self.error is None and self.confidence == "low"
+        return self.error is None and not self.skipped and self.confidence == "low"
 
 
 # ------------------------------------------------------------------ client
@@ -308,6 +314,13 @@ class Answerer:
 
     def answer(self, q: Question, transcript: str = "") -> Answer:
         """Answer one question. Never raises: errors are stored on the Answer."""
+        if q.personal:
+            return Answer(
+                question=q,
+                skipped=True,
+                confidence="",
+                explanation="This asks for your own information, so it wasn't sent to Claude.",
+            )
         try:
             response = self._request(q, transcript)
         except AnswerError as exc:
@@ -348,6 +361,8 @@ def export_markdown(answers: list[Answer], title: str = "Suggested answers") -> 
         lines.append("")
         if a.error:
             lines.append(f"**Error:** {a.error}")
+        elif a.skipped:
+            lines.append("**Skipped:** personal question, fill this in yourself.")
         else:
             flag = " ⚠️" if a.is_low_confidence else ""
             lines.append(f"**Answer:** {a.answer_text}")
@@ -374,6 +389,8 @@ def export_text(answers: list[Answer], title: str = "Suggested answers") -> str:
             lines.append("   Options: " + " | ".join(q.options))
         if a.error:
             lines.append(f"   ERROR: {a.error}")
+        elif a.skipped:
+            lines.append("   SKIPPED: personal question, fill this in yourself.")
         else:
             flag = "  <-- LOW CONFIDENCE, double-check" if a.is_low_confidence else ""
             lines.append(f"   Answer: {a.answer_text}")

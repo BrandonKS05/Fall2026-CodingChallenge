@@ -159,3 +159,12 @@ def test_exports():
     assert "# Quiz" in md and "**Answer:** Mars" in md and "⚠️" in md and "**Error:** Rate limited" in md
     txt = answerer.export_text([ok, bad], "Quiz")
     assert "Answer: Mars" in txt and "LOW CONFIDENCE" in txt and "ERROR: Rate limited" in txt
+
+
+def test_personal_question_not_sent():
+    client = FakeClient([])
+    q = fp.Question(id="n", title="이름이 무엇입니까?", qtype=fp.SHORT_ANSWER, personal=True)
+    result = answerer.Answerer(client).answer(q)
+    assert result.skipped and not result.is_low_confidence and result.error is None
+    assert client.messages.calls == []
+    assert "SKIPPED" in answerer.export_text([result])

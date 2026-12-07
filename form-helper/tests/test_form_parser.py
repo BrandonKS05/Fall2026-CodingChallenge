@@ -132,3 +132,39 @@ Q4. What did the speaker mention first? [listening] [short]
 def test_manual_empty_raises():
     with pytest.raises(fp.FormParseError):
         fp.parse_manual_questions("   \n\n ")
+
+
+@pytest.mark.parametrize(
+    "title,expected",
+    [
+        ("이름이 무엇입니까?", True),
+        ("학번", True),
+        ("What is your name?", True),
+        ("Email address", True),
+        ("이 사람의 이름은 무엇입니까?", False),
+        ("Which name did the speaker use?", False),
+        ("1. Choose the person who speaks in a wrong way.", False),
+    ],
+)
+def test_personal_questions(title, expected):
+    assert fp.is_personal_question(title) is expected
+
+
+def test_korean_listening_section():
+    data = json.loads(json.dumps(SAMPLE_DATA))
+    data[1][1] = [
+        [1, "II. 듣기", None, 8, None],
+        [2, "민수 씨는 어디에 갑니까?", None, 0, [[20, None, 1]]],
+    ]
+    q = fp.parse_form_html(sample_html(data)).questions[0]
+    assert q.listening and not q.personal
+
+
+def test_load_saved_page(tmp_path):
+    page = tmp_path / "form.html"
+    page.write_text(sample_html(), encoding="utf-8")
+    assert fp.load_form_file(str(page)).title == "Astronomy Quiz"
+    other = tmp_path / "other.html"
+    other.write_text("<html>thanks for your response</html>", encoding="utf-8")
+    with pytest.raises(fp.FormParseError, match="doesn't contain"):
+        fp.load_form_file(str(other))

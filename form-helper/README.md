@@ -14,6 +14,11 @@ answer into the form yourself.
    type and options: short answer, paragraph, multiple choice, checkboxes, dropdown (linear
    scales become multiple choice; each grid row becomes its own question). If loading fails,
    click **Paste questions…** and type or paste them in (the format is explained in that window).
+   **Forms that need sign-in** (for example ones that record your email) can't be downloaded
+   by the app. Open the form in your browser while signed in, save the page with Ctrl+S / Cmd+S,
+   and click **Open saved page…**. That one file holds every page of the form, including the
+   ones behind **Next**. Questions about you (name, student ID, email) are marked **Skip**, are
+   never sent to Claude, and are left for you to fill in.
 2. **Textbook**: pick a PDF, DOCX or TXT file. If it is under the token limit (150,000 by
    default, about 600,000 characters) the whole book is sent with every question and cached,
    so later questions cost much less. Longer books are split into chunks and each question

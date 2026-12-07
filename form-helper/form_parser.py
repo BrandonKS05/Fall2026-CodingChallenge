@@ -45,7 +45,26 @@ TYPE_LABELS = {
     DROPDOWN: "Dropdown",
 }
 
-_LISTENING_WORDS = re.compile(r"\b(listen\w*|audio|video|recording|youtube)\b", re.I)
+_LISTENING_WORDS = re.compile(
+    r"\b(listen\w*|audio|video|recording|youtube)\b|듣기|청해|녹음|오디오|비디오|동영상|영상", re.I
+)
+# Questions about the person filling in the form: Claude can't know these.
+# Korean fields must START the question ("이름이 무엇입니까?"), so a listening
+# question like "이 사람의 이름은?" is not skipped.
+_PERSONAL_START = re.compile(
+    r"^\s*((full|first|last)\s+name|name|surname|e-?mail(\s+address)?|student\s*(id|number|no)"
+    r"|phone(\s+number)?|class\s+section)\b"
+    r"|^\s*((당신|본인|학생)의\s*)?(이름|성함|학번|이메일|전화번호|연락처|분반)",
+    re.I,
+)
+_PERSONAL_ANYWHERE = re.compile(
+    r"\byour\s+((full|first|last)\s+)?(name|e-?mail|student\s*(id|number)|phone)\b", re.I
+)
+
+
+def is_personal_question(title: str) -> bool:
+    title = title or ""
+    return bool(_PERSONAL_START.search(title) or _PERSONAL_ANYWHERE.search(title))
 
 
 class FormParseError(Exception):
@@ -62,6 +81,7 @@ class Question:
     section: str = ""
     required: bool = False
     listening: bool = False
+    personal: bool = False  # asks for the user's own info (name, ID...): never sent to Claude
 
     @property
     def is_choice(self) -> bool:
@@ -110,6 +130,15 @@ def normalize_form_url(url: str) -> str:
     return urlunparse((parsed.scheme or "https", parsed.netloc, path, "", "", ""))
 
 
+SIGN_IN_HELP = (
+    "This form requires a Google sign-in (for example because it records your email), "
+    "so the app can't download it by itself.\n\n"
+    "Instead: open the form in your browser while signed in, press Ctrl+S (Cmd+S on a Mac) "
+    "to save the page as HTML, then click 'Open saved page…' and choose that file. "
+    "All pages of the form are in that one file, even the ones behind 'Next'."
+)
+
+
 def fetch_form_html(url: str, timeout: float = 20.0) -> str:
     """Download the viewform page. Raises FormParseError with a readable message."""
     import requests  # imported lazily so tests don't need it
@@ -124,11 +153,8 @@ def fetch_form_html(url: str, timeout: float = 20.0) -> str:
     except requests.exceptions.RequestException as exc:
         raise FormParseError(f"Couldn't reach Google Forms: {exc}") from exc
 
-    if "accounts.google.com" in resp.url:
-        raise FormParseError(
-            "Google asked for a sign-in. Make sure the form is public "
-            "(Settings → Responses → untick 'Restrict to users in ...')."
-        )
+    if "accounts.google.com" in resp.url or "ServiceLogin" in resp.url:
+        raise FormParseError(SIGN_IN_HELP)
     if resp.status_code == 404:
         raise FormParseError("Form not found (404). Check the URL.")
     if resp.status_code >= 400:
@@ -224,6 +250,7 @@ def parse_load_data(data: list) -> Form:
                 section=section,
                 required=bool(required),
                 listening=listening,
+                personal=is_personal_question(qtitle),
             )
 
         entry = entries[0] if entries else None
@@ -268,6 +295,21 @@ def parse_form_html(html: str) -> Form:
     return parse_load_data(extract_load_data(html))
 
 
+def load_form_file(path: str) -> Form:
+    """Parse a form page the user saved from their browser (works for sign-in forms)."""
+    try:
+        with open(path, "rb") as fh:
+            html = fh.read().decode("utf-8", errors="replace")
+    except OSError as exc:
+        raise FormParseError(f"Couldn't open {path}: {exc}") from exc
+    if "FB_PUBLIC_LOAD_DATA_" not in html:
+        raise FormParseError(
+            "That file doesn't contain Google Form data. Save the form page itself "
+            "(the one with the questions), not a response or confirmation page."
+        )
+    return parse_form_html(html)
+
+
 def load_form(url: str) -> Form:
     """Fetch and parse a public Google Form."""
     return parse_form_html(fetch_form_html(url))
@@ -285,6 +327,7 @@ Optional tags anywhere in the question line:
   [paragraph]   a free-response answer (the default when there are no options)
   [short]       a short free-response answer
   [listening]   use the listening transcript for this question
+  [skip]        your own info (name, student ID...): not sent to Claude
 
 Example:
 
@@ -300,7 +343,7 @@ c) Rome
 
 _OPTION_LINE = re.compile(r"^\s*(?:[-*•]|\(?[a-zA-Z]\)|[a-zA-Z][.)]|\(?\d+\))\s+(.*\S)\s*$")
 _NUMBER_PREFIX = re.compile(r"^\s*(?:Q(?:uestion)?\s*)?\d+\s*[.):-]\s*", re.I)
-_TAG = re.compile(r"\[(checkboxes|checkbox|dropdown|paragraph|listening|short)\]", re.I)
+_TAG = re.compile(r"\[(checkboxes|checkbox|dropdown|paragraph|listening|short|skip)\]", re.I)
 
 
 def parse_manual_questions(text: str) -> list[Question]:
@@ -341,6 +384,7 @@ def parse_manual_questions(text: str) -> list[Question]:
                 qtype=qtype,
                 options=options if qtype in CHOICE_TYPES else [],
                 listening="listening" in tags,
+                personal="skip" in tags or is_personal_question(title),
             )
         )
     if not questions:
